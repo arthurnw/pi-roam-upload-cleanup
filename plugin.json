@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "anw.upload-cleanup",
+	"version": "0.1.0",
+	"title": "Upload Cleanup",
+	"description": "Automatically clean up old files in Pi Roam's uploads folder on a configurable schedule and by file type.",
+	"icon": "delete",
+	"requires": []
+}
