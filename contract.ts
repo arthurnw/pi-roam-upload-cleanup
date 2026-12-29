@@ -7,6 +7,7 @@ import {
 	num,
 	obj,
 	oneOf,
+	opt,
 	Server,
 	type Static,
 	str,
@@ -90,6 +91,11 @@ export const UploadCleanupService = uploadCleanupPlugin.remote("service", {
 		status: method(obj({}), CleanupStatusSchema),
 		updateConfig: method(CleanupConfigSchema, CleanupStatusSchema),
 		preview: method(CleanupConfigSchema, CleanupPreviewSchema),
-		runNow: method(obj({}), CleanupRunResultSchema),
+		runNow: method(
+			obj({
+				all: opt(bool()),
+			}),
+			CleanupRunResultSchema,
+		),
 	},
 });

@@ -85,11 +85,12 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
 export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 	const host = useHost();
 	const { t } = useMessages(messages);
-	const loadAction = useAction();
-	const saveAction = useAction();
-	const previewAction = useAction();
-	const runAction = useAction();
+	const { run: runLoad } = useAction();
+	const { run: runSave } = useAction();
+	const { overlap: runPreview } = useAction();
+	const { run: runCleanup } = useAction();
 	const mountedRef = useRef(true);
+	const didInitRef = useRef(false);
 
 	const daysInputId = useId();
 	const customExtInputId = useId();
@@ -103,6 +104,7 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 	const [saving, setSaving] = useState(false);
 	const [savedNotice, setSavedNotice] = useState(false);
 	const [running, setRunning] = useState(false);
+	const [confirmingAll, setConfirmingAll] = useState(false);
 	const [recentRun, setRecentRun] = useState<CleanupRunSummary | null>(null);
 	const [error, setError] = useState<string | null>(null);
 
@@ -126,7 +128,7 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 			else setLoading(true);
 			setError(null);
 			try {
-				const result = await loadAction.run((ctx) =>
+				const result = await runLoad((ctx) =>
 					host.root(async (root) => {
 						const service = await root.get(UploadCleanupService, {});
 						return await service.status({}, root);
@@ -148,10 +150,12 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 				}
 			}
 		},
-		[applyStatus, host, loadAction, t],
+		[applyStatus, host, runLoad, t],
 	);
 
 	useEffect(() => {
+		if (didInitRef.current) return;
+		didInitRef.current = true;
 		void fetchStatus(false);
 	}, [fetchStatus]);
 
@@ -161,7 +165,7 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 			setError(null);
 			setSavedNotice(false);
 			try {
-				const result = await saveAction.run((ctx) =>
+				const result = await runSave((ctx) =>
 					host.root(async (root) => {
 						const service = await root.get(UploadCleanupService, {});
 						return await service.updateConfig(nextConfig, root);
@@ -183,7 +187,7 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 				}
 			}
 		},
-		[applyStatus, host, saveAction, t],
+		[applyStatus, host, runSave, t],
 	);
 
 	const parsedCustomDraft = useMemo(() => parseCustomExtensionsText(customExtDraft), [customExtDraft]);
@@ -211,7 +215,7 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 		const timer = setTimeout(() => {
 			void (async () => {
 				try {
-					const result = await previewAction.run((ctx) =>
+					const result = await runPreview((ctx) =>
 						host.root(async (root) => {
 							const service = await root.get(UploadCleanupService, {});
 							return await service.preview(draftConfig, root);
@@ -226,7 +230,7 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 			})();
 		}, 250);
 		return () => clearTimeout(timer);
-	}, [draftConfig, hasUnsavedTextEdits, host, previewAction]);
+	}, [draftConfig, hasUnsavedTextEdits, host, runPreview]);
 
 	// Clear "Saved" indicator gently after a couple seconds.
 	useEffect(() => {
@@ -265,20 +269,21 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 		void commitConfig(draftConfig);
 	};
 
-	const handleRunNow = async () => {
+	const handleRunNow = async (all: boolean) => {
 		if (!status) return;
-		// Save pending text edits first so "Clean up now" always runs the rules shown on screen.
-		if (hasUnsavedTextEdits && draftConfig) {
+		// Save pending text edits first so "Clean up matching" always runs the rules shown on screen.
+		if (!all && hasUnsavedTextEdits && draftConfig) {
 			await commitConfig(draftConfig);
 		}
+		setConfirmingAll(false);
 		setRunning(true);
 		setError(null);
 		setRecentRun(null);
 		try {
-			const result = await runAction.run((ctx) =>
+			const result = await runCleanup((ctx) =>
 				host.root(async (root) => {
 					const service = await root.get(UploadCleanupService, {});
-					return await service.runNow({}, root);
+					return await service.runNow({ all }, root);
 				}, ctx),
 			);
 			if (!mountedRef.current || result === undefined) return;
@@ -582,24 +587,69 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 									{formatFileCount(preview.matchCount)} ({formatBytes(preview.matchBytes)})
 								</span>
 								<span className="anw-uc__hint">
-									match your current rules and will be removed on the next cleanup.
+									match your current rules (older than {draftConfig.maxAgeDays}{" "}
+									{draftConfig.maxAgeDays === 1 ? "day" : "days"}) and will be removed on the next cleanup.
 								</span>
 							</>
+						) : stats.totalCount > 0 ? (
+							<span className="anw-uc__hint">
+								0 of {formatBytes(stats.totalBytes)} match your current rules (files must be older than{" "}
+								{draftConfig.maxAgeDays} {draftConfig.maxAgeDays === 1 ? "day" : "days"}).
+							</span>
 						) : (
 							<span className="anw-uc__hint">{t("noMatches")}</span>
 						)}
 					</div>
 
-					<button
-						className="anw-uc__btn anw-uc__btn--primary"
-						disabled={running || saving}
-						onClick={() => void handleRunNow()}
-						type="button"
-					>
-						<DeleteIcon />
-						<span>{running ? t("cleaning") : t("cleanNow")}</span>
-					</button>
+					<div className="anw-uc__action-row">
+						<button
+							className="anw-uc__btn anw-uc__btn--primary"
+							disabled={running || saving}
+							onClick={() => void handleRunNow(false)}
+							type="button"
+						>
+							<DeleteIcon />
+							<span>{running ? t("cleaning") : t("cleanNow")}</span>
+						</button>
+						{stats.totalCount > 0 && !confirmingAll && (
+							<button
+								className="anw-uc__btn anw-uc__btn--danger-subtle"
+								disabled={running || saving}
+								onClick={() => setConfirmingAll(true)}
+								type="button"
+							>
+								{t("cleanAll")}
+							</button>
+						)}
+					</div>
 				</div>
+
+				{confirmingAll && (
+					<div className="anw-uc__confirm-box" role="alert">
+						<span className="anw-uc__confirm-text">
+							Delete all {formatFileCount(stats.totalCount)} ({formatBytes(stats.totalBytes)}) right now,
+							ignoring age and file type rules?
+						</span>
+						<div className="anw-uc__action-row">
+							<button
+								className="anw-uc__btn anw-uc__btn--danger"
+								disabled={running}
+								onClick={() => void handleRunNow(true)}
+								type="button"
+							>
+								{running ? t("cleaning") : t("confirmDeleteAll")}
+							</button>
+							<button
+								className="anw-uc__btn anw-uc__btn--subtle"
+								disabled={running}
+								onClick={() => setConfirmingAll(false)}
+								type="button"
+							>
+								{t("cancel")}
+							</button>
+						</div>
+					</div>
+				)}
 
 				{recentRun && (
 					<output className="anw-uc__banner anw-uc__banner--ok">

@@ -556,6 +556,48 @@
 	background: var(--uc-surface-hover);
 }
 
+.anw-uc__btn--danger-subtle {
+	background: var(--uc-danger-soft);
+	color: var(--uc-danger);
+}
+
+.anw-uc__btn--danger-subtle:hover:not(:disabled) {
+	filter: brightness(1.06);
+}
+
+.anw-uc__btn--danger {
+	background: var(--uc-danger);
+	color: #ffffff;
+}
+
+.anw-uc__btn--danger:hover:not(:disabled) {
+	filter: brightness(1.06);
+}
+
+.anw-uc__action-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.anw-uc__confirm-box {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	flex-wrap: wrap;
+	padding: 12px 14px;
+	border-radius: var(--uc-radius-sm);
+	background: var(--uc-danger-soft);
+}
+
+.anw-uc__confirm-text {
+	font-size: 13px;
+	color: var(--uc-text);
+	flex: 1 1 220px;
+}
+
 .anw-uc__meta-grid {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -75,7 +75,7 @@ export default defineFacet((host) => {
 				status: async () => getScheduler().getStatus(),
 				updateConfig: async (config) => getScheduler().updateConfig(config),
 				preview: async (config) => getScheduler().preview(config),
-				runNow: async () => getScheduler().runNow(),
+				runNow: async ({ all }) => getScheduler().runNow({ all: all === true }),
 			};
 		},
 		{ admit: admitCleanup },

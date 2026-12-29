@@ -269,4 +269,39 @@ describe("scheduler & persistence", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it("supports manual clean-up-all ignoring age and file type rules while keeping safety guards", async () => {
+		const root = await makeTempDir("anw-uc-all-");
+		const now = Date.UTC(2026, 0, 30, 12, 0, 0);
+		const uploadsDir = path.join(root, "uploads");
+		const configPath = path.join(root, "config", "config.json");
+
+		const scheduler = new UploadCleanupScheduler({
+			uploadsDir,
+			configPath,
+			now: () => now,
+		});
+
+		try {
+			const freshImg = path.join(uploadsDir, "ws-1", "today.png");
+			const freshTxt = path.join(uploadsDir, "ws-1", "notes.txt");
+			const inFlight = path.join(uploadsDir, "ws-1", "active.mov.part");
+			await writeAgedFile(freshImg, "1234", now - 1000);
+			await writeAgedFile(freshTxt, "12345", now - 1000);
+			await writeAgedFile(inFlight, "123", now - 1000);
+
+			await scheduler.start();
+			const res = await scheduler.runNow({ all: true });
+			assert.equal(res.summary.removedCount, 2);
+			assert.equal(res.summary.bytesFreed, 9);
+			assert.equal(res.summary.skippedCount, 1);
+			assert.equal(await exists(freshImg), false);
+			assert.equal(await exists(freshTxt), false);
+			assert.equal(await exists(inFlight), true);
+			assert.equal(await exists(uploadsDir), true);
+		} finally {
+			scheduler.stop();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });

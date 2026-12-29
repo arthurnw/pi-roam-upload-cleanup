@@ -262,6 +262,8 @@ export async function scanUploadsStats(uploadsDir: string): Promise<UploadsDiskS
 export type CleanupExecutionOptions = {
 	readonly dryRun: boolean;
 	readonly nowMs?: number;
+	/** When true, deletes all eligible regular files regardless of age or file type rules. */
+	readonly all?: boolean;
 };
 
 export type CleanupExecutionResult = {
@@ -331,7 +333,7 @@ export async function runCleanupPass(
 					result.skippedCount += 1;
 					continue;
 				}
-				if (!matchesFileTypes(entry.name, config)) {
+				if (!options.all && !matchesFileTypes(entry.name, config)) {
 					continue;
 				}
 				let st: Awaited<ReturnType<typeof lstat>>;
@@ -346,7 +348,7 @@ export async function runCleanupPass(
 					result.skippedCount += 1;
 					continue;
 				}
-				if (st.mtimeMs > cutoffMs) {
+				if (!options.all && st.mtimeMs > cutoffMs) {
 					continue;
 				}
 
@@ -600,7 +602,7 @@ export class UploadCleanupScheduler {
 		return this.getStatus();
 	}
 
-	async runCleanup(trigger: CleanupTrigger): Promise<CleanupRunSummary> {
+	async runCleanup(trigger: CleanupTrigger, options?: { readonly all?: boolean }): Promise<CleanupRunSummary> {
 		await this.#ensureLoaded();
 		if (this.#inFlight) {
 			return this.#inFlight;
@@ -608,7 +610,11 @@ export class UploadCleanupScheduler {
 		const task = (async (): Promise<CleanupRunSummary> => {
 			const timestamp = this.#now();
 			try {
-				const pass = await runCleanupPass(this.#uploadsDir, this.#config, { dryRun: false, nowMs: timestamp });
+				const pass = await runCleanupPass(this.#uploadsDir, this.#config, {
+					dryRun: false,
+					nowMs: timestamp,
+					all: options?.all === true,
+				});
 				const summary: CleanupRunSummary = {
 					timestamp,
 					trigger,
@@ -647,8 +653,8 @@ export class UploadCleanupScheduler {
 		}
 	}
 
-	async runNow(): Promise<CleanupRunResult> {
-		const summary = await this.runCleanup("manual");
+	async runNow(options?: { readonly all?: boolean }): Promise<CleanupRunResult> {
+		const summary = await this.runCleanup("manual", options);
 		if (this.#config.enabled) {
 			this.#armTimer();
 		}
