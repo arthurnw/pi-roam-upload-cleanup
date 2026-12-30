@@ -4,6 +4,9 @@ import { lstat, readdir, readFile, realpath, rm, rmdir } from "node:fs/promises"
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { normalizeWorktreeRoots } from "./config.ts";
+
+export { normalizeWorktreeRoots } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
 const MS_PER_DAY = 86_400_000;
@@ -80,21 +83,6 @@ export function expandHome(raw: string, home = homedir()): string {
 	if (raw === "~") return home;
 	if (raw.startsWith("~/")) return path.join(home, raw.slice(2));
 	return raw;
-}
-
-/** Normalizes a list of worktree root directories (deduplicated, trimmed, non-empty). */
-export function normalizeWorktreeRoots(rawList: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const item of rawList) {
-		for (const token of item.split(/[\n,]+/)) {
-			const trimmed = token.trim();
-			if (trimmed.length === 0 || seen.has(trimmed)) continue;
-			seen.add(trimmed);
-			out.push(trimmed);
-		}
-	}
-	return out;
 }
 
 async function measureDir(dir: string): Promise<{ bytes: number; fileCount: number; newestMtimeMs: number }> {
@@ -376,118 +364,52 @@ export async function inspectWorktree(
 ): Promise<WorktreeInspection> {
 	const nowMs = options.nowMs ?? Date.now();
 	const measured = await measureDir(worktreeDir);
-	const commonDir = await git(worktreeDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-	if (!commonDir) {
-		return {
-			path: worktreeDir,
-			repoRoot: null,
-			branch: "",
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: false,
-			reason: "not-worktree",
-		};
-	}
-	const repoRoot = path.dirname(commonDir);
-	const branch = (await git(worktreeDir, ["symbolic-ref", "--quiet", "--short", "HEAD"])) ?? "";
+	let repoRoot: string | null = null;
+	let branch = "";
 
-	const status = await git(worktreeDir, ["status", "--porcelain", "--untracked-files=all"]);
-	if (status === null || status.length > 0) {
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: false,
-			reason: "dirty",
-		};
-	}
-
-	const cutoffMs = nowMs - Math.max(0, options.maxAgeDays) * MS_PER_DAY;
-	if (options.maxAgeDays > 0 && measured.newestMtimeMs > cutoffMs) {
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: false,
-			reason: "too-recent",
-		};
-	}
-
-	const baseRef = await resolveBaseRef(repoRoot);
-	if (!baseRef) {
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: false,
-			reason: "unmerged",
-		};
-	}
-
-	if (branch === "") {
-		const isAncestor = await gitOk(worktreeDir, ["merge-base", "--is-ancestor", "HEAD", baseRef]);
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: isAncestor,
-			reason: isAncestor ? "detached-merged" : "unmerged",
-		};
-	}
-
-	if (await gitOk(repoRoot, ["merge-base", "--is-ancestor", branch, baseRef])) {
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: true,
-			reason: "merged",
-		};
-	}
-
-	if (await isSquashMerged(repoRoot, baseRef, branch)) {
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: true,
-			reason: "squash-merged",
-		};
-	}
-
-	if (options.checkGitHubPr && (await isMergedGitHubPr(repoRoot, branch))) {
-		return {
-			path: worktreeDir,
-			repoRoot,
-			branch,
-			bytes: measured.bytes,
-			mtimeMs: measured.newestMtimeMs,
-			eligible: true,
-			reason: "pr-merged",
-		};
-	}
-
-	return {
+	const makeResult = (eligible: boolean, reason: WorktreeStatusReason): WorktreeInspection => ({
 		path: worktreeDir,
 		repoRoot,
 		branch,
 		bytes: measured.bytes,
 		mtimeMs: measured.newestMtimeMs,
-		eligible: false,
-		reason: "unmerged",
-	};
+		eligible,
+		reason,
+	});
+
+	const commonDir = await git(worktreeDir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+	if (!commonDir) return makeResult(false, "not-worktree");
+
+	repoRoot = path.dirname(commonDir);
+	branch = (await git(worktreeDir, ["symbolic-ref", "--quiet", "--short", "HEAD"])) ?? "";
+
+	const status = await git(worktreeDir, ["status", "--porcelain", "--untracked-files=all"]);
+	if (status === null || status.length > 0) return makeResult(false, "dirty");
+
+	const cutoffMs = nowMs - Math.max(0, options.maxAgeDays) * MS_PER_DAY;
+	if (options.maxAgeDays > 0 && measured.newestMtimeMs > cutoffMs) return makeResult(false, "too-recent");
+
+	const baseRef = await resolveBaseRef(repoRoot);
+	if (!baseRef) return makeResult(false, "unmerged");
+
+	if (branch === "") {
+		const isAncestor = await gitOk(worktreeDir, ["merge-base", "--is-ancestor", "HEAD", baseRef]);
+		return makeResult(isAncestor, isAncestor ? "detached-merged" : "unmerged");
+	}
+
+	if (await gitOk(repoRoot, ["merge-base", "--is-ancestor", branch, baseRef])) {
+		return makeResult(true, "merged");
+	}
+
+	if (await isSquashMerged(repoRoot, baseRef, branch)) {
+		return makeResult(true, "squash-merged");
+	}
+
+	if (options.checkGitHubPr && (await isMergedGitHubPr(repoRoot, branch))) {
+		return makeResult(true, "pr-merged");
+	}
+
+	return makeResult(false, "unmerged");
 }
 
 /** Scans and optionally cleans eligible git worktrees across configured root directories. */

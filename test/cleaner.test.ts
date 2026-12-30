@@ -12,6 +12,7 @@ import {
 	normalizeConfig,
 	normalizeExtensionList,
 	runCleanupPass,
+	savePersistedState,
 	scanUploadsStats,
 	UploadCleanupScheduler,
 } from "../src/cleaner.ts";
@@ -361,6 +362,40 @@ describe("scheduler & persistence", () => {
 			const res = await runCleanupPass(uploadsDir, DEFAULT_CONFIG, { dryRun: true, nowMs: now });
 			assert.equal(res.matchCount, 1);
 			assert.equal(res.skippedCount, 2);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves scratch and worktree counts in persisted lastRun across reloads", async () => {
+		const root = await makeTempDir("anw-uc-lastrun-");
+		const configPath = path.join(root, "config", "config.json");
+		const ts = Date.UTC(2026, 2, 1, 10, 0, 0);
+
+		try {
+			await savePersistedState(configPath, {
+				version: 1,
+				config: DEFAULT_CONFIG,
+				lastRun: {
+					timestamp: ts,
+					trigger: "manual",
+					removedCount: 2,
+					bytesFreed: 4096,
+					emptyDirsRemoved: 1,
+					skippedCount: 0,
+					scratchRemovedCount: 3,
+					scratchBytesFreed: 1024,
+					worktreesRemovedCount: 1,
+					worktreesBytesFreed: 8192,
+					error: null,
+				},
+			});
+
+			const reloaded = await loadPersistedState(configPath);
+			assert.equal(reloaded.lastRun?.scratchRemovedCount, 3);
+			assert.equal(reloaded.lastRun?.scratchBytesFreed, 1024);
+			assert.equal(reloaded.lastRun?.worktreesRemovedCount, 1);
+			assert.equal(reloaded.lastRun?.worktreesBytesFreed, 8192);
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

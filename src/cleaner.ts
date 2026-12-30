@@ -10,57 +10,36 @@ import type {
 	CleanupRunSummary,
 	CleanupStatus,
 	CleanupTrigger,
-	FileTypePreset,
 	UploadsDiskStats,
 } from "../contract.ts";
 import {
-	normalizeWorktreeRoots,
-	resolveScratchDir,
-	runScratchCleanupPass,
-	runWorktreeCleanupPass,
-} from "./workspace-cleaner.ts";
+	categorizeFile,
+	DEFAULT_CONFIG,
+	DEFAULT_SCRATCH_MAX_AGE_DAYS,
+	DEFAULT_WORKTREE_MAX_AGE_DAYS,
+	DEFAULT_WORKTREE_ROOTS,
+	isInFlightTempFile,
+	matchesFileTypes,
+	normalizeConfig,
+} from "./config.ts";
+import { resolveScratchDir, runScratchCleanupPass, runWorktreeCleanupPass } from "./workspace-cleaner.ts";
 
-export const VIDEO_EXTENSIONS: ReadonlySet<string> = new Set([".mov", ".mp4", ".webm", ".m4v"]);
-export const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"]);
-
-const VALID_PRESETS: ReadonlySet<string> = new Set<FileTypePreset>(["videos", "images", "all"]);
-
-const IN_FLIGHT_SUFFIXES = [
-	".tmp",
-	".part",
-	".partial",
-	".uploading",
-	".download",
-	".crdownload",
-	".incomplete",
-	".swp",
-	".swo",
-] as const;
+export {
+	categorizeFile,
+	DEFAULT_CONFIG,
+	IMAGE_EXTENSIONS,
+	isInFlightTempFile,
+	matchesFileTypes,
+	normalizeConfig,
+	normalizeExtension,
+	normalizeExtensionList,
+	VIDEO_EXTENSIONS,
+} from "./config.ts";
 
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
 /** Node.js `setTimeout` clamps delays above 2^31 - 1 ms (~24.85 days) to 1 ms. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
-const MIN_INTERVAL_HOURS = 1;
-const MAX_INTERVAL_HOURS = 720;
-const MIN_AGE_DAYS = 1;
-const MAX_AGE_DAYS = 3_650;
-
-export const DEFAULT_CONFIG: CleanupConfig = {
-	enabled: true,
-	intervalHours: 24,
-	maxAgeDays: 14,
-	fileTypes: ["videos", "images"],
-	customExtensions: [],
-	scratchEnabled: false,
-	scratchMaxAgeDays: 14,
-	scratchEmptyOnly: true,
-	worktreesEnabled: false,
-	worktreeRoots: ["~/worktrees"],
-	worktreeMaxAgeDays: 7,
-	worktreeCheckGitHubPr: true,
-	worktreePreRemoveCommand: "",
-};
 
 type PersistedState = {
 	readonly version: 1;
@@ -80,151 +59,6 @@ export function resolveUploadsDir(
 /** Resolves the persisted config file path (`~/.config/pi/upload-cleanup/config.json`). */
 export function resolveConfigPath(home: string = homedir()): string {
 	return path.join(home, ".config", "pi", "upload-cleanup", "config.json");
-}
-
-/** Normalizes a single file extension (e.g. `pdf`, `*.PDF`, `.tar.gz` -> `.pdf`, `.tar.gz`). */
-export function normalizeExtension(raw: string): string | null {
-	let cleaned = raw.trim().toLowerCase();
-	if (cleaned.startsWith("*")) {
-		cleaned = cleaned.slice(1);
-	}
-	if (cleaned.length === 0) return null;
-	if (!cleaned.startsWith(".")) {
-		cleaned = `.${cleaned}`;
-	}
-	if (cleaned.includes("/") || cleaned.includes("\\") || cleaned.includes("..")) {
-		return null;
-	}
-	if (!/^\.[a-z0-9][a-z0-9._-]{0,30}$/.test(cleaned)) {
-		return null;
-	}
-	return cleaned;
-}
-
-/** Parses a comma/whitespace-separated list of custom extensions into normalized unique entries. */
-export function normalizeExtensionList(rawList: readonly string[]): string[] {
-	const seen = new Set<string>();
-	const result: string[] = [];
-	for (const item of rawList) {
-		for (const token of item.split(/[\s,;]+/)) {
-			const norm = normalizeExtension(token);
-			if (norm && !seen.has(norm)) {
-				seen.add(norm);
-				result.push(norm);
-			}
-		}
-	}
-	return result;
-}
-
-/** Normalizes and clamps user-provided or on-disk config to safe bounds. */
-export function normalizeConfig(input: Partial<CleanupConfig> | null | undefined): CleanupConfig {
-	const raw = input ?? {};
-	const enabled = typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_CONFIG.enabled;
-
-	const rawInterval =
-		typeof raw.intervalHours === "number" && Number.isFinite(raw.intervalHours)
-			? Math.round(raw.intervalHours)
-			: DEFAULT_CONFIG.intervalHours;
-	const intervalHours = Math.min(MAX_INTERVAL_HOURS, Math.max(MIN_INTERVAL_HOURS, rawInterval));
-
-	const rawAge =
-		typeof raw.maxAgeDays === "number" && Number.isFinite(raw.maxAgeDays)
-			? Math.round(raw.maxAgeDays)
-			: DEFAULT_CONFIG.maxAgeDays;
-	const maxAgeDays = Math.min(MAX_AGE_DAYS, Math.max(MIN_AGE_DAYS, rawAge));
-
-	let fileTypes: FileTypePreset[];
-	if (Array.isArray(raw.fileTypes)) {
-		const seen = new Set<FileTypePreset>();
-		fileTypes = [];
-		for (const item of raw.fileTypes) {
-			if (typeof item === "string" && VALID_PRESETS.has(item)) {
-				const preset = item as FileTypePreset;
-				if (!seen.has(preset)) {
-					seen.add(preset);
-					fileTypes.push(preset);
-				}
-			}
-		}
-	} else {
-		fileTypes = [...DEFAULT_CONFIG.fileTypes];
-	}
-
-	const customExtensions = Array.isArray(raw.customExtensions)
-		? normalizeExtensionList(raw.customExtensions.filter((v): v is string => typeof v === "string"))
-		: [...DEFAULT_CONFIG.customExtensions];
-
-	const scratchEnabled = typeof raw.scratchEnabled === "boolean" ? raw.scratchEnabled : false;
-	const rawScratchAge =
-		typeof raw.scratchMaxAgeDays === "number" && Number.isFinite(raw.scratchMaxAgeDays)
-			? Math.round(raw.scratchMaxAgeDays)
-			: 14;
-	const scratchMaxAgeDays = Math.min(MAX_AGE_DAYS, Math.max(0, rawScratchAge));
-	const scratchEmptyOnly = typeof raw.scratchEmptyOnly === "boolean" ? raw.scratchEmptyOnly : true;
-
-	const worktreesEnabled = typeof raw.worktreesEnabled === "boolean" ? raw.worktreesEnabled : false;
-	const worktreeRoots = Array.isArray(raw.worktreeRoots)
-		? normalizeWorktreeRoots(raw.worktreeRoots.filter((v): v is string => typeof v === "string"))
-		: ["~/worktrees"];
-	const rawWorktreeAge =
-		typeof raw.worktreeMaxAgeDays === "number" && Number.isFinite(raw.worktreeMaxAgeDays)
-			? Math.round(raw.worktreeMaxAgeDays)
-			: 7;
-	const worktreeMaxAgeDays = Math.min(MAX_AGE_DAYS, Math.max(0, rawWorktreeAge));
-	const worktreeCheckGitHubPr = typeof raw.worktreeCheckGitHubPr === "boolean" ? raw.worktreeCheckGitHubPr : true;
-	const worktreePreRemoveCommand =
-		typeof raw.worktreePreRemoveCommand === "string" ? raw.worktreePreRemoveCommand.trim() : "";
-
-	return {
-		enabled,
-		intervalHours,
-		maxAgeDays,
-		fileTypes,
-		customExtensions,
-		scratchEnabled,
-		scratchMaxAgeDays,
-		scratchEmptyOnly,
-		worktreesEnabled,
-		worktreeRoots,
-		worktreeMaxAgeDays,
-		worktreeCheckGitHubPr,
-		worktreePreRemoveCommand,
-	};
-}
-
-/** Returns true if a filename looks like an in-flight temporary upload or lock file. */
-export function isInFlightTempFile(fileName: string): boolean {
-	const lower = fileName.toLowerCase();
-	if (lower.startsWith(".tmp") || lower.startsWith(".#") || lower.startsWith("~")) {
-		return true;
-	}
-	return IN_FLIGHT_SUFFIXES.some((suffix) => lower.endsWith(suffix));
-}
-
-/** Categorizes a filename for disk usage breakdown. */
-export function categorizeFile(fileName: string): "videos" | "images" | "other" {
-	const ext = path.extname(fileName).toLowerCase();
-	if (VIDEO_EXTENSIONS.has(ext)) return "videos";
-	if (IMAGE_EXTENSIONS.has(ext)) return "images";
-	return "other";
-}
-
-/** Returns true if `fileName` matches the configured file type presets or custom extensions. */
-export function matchesFileTypes(fileName: string, config: CleanupConfig): boolean {
-	if (config.fileTypes.includes("all")) return true;
-	const lower = fileName.toLowerCase();
-	const ext = path.extname(lower);
-	if (config.fileTypes.includes("videos") && VIDEO_EXTENSIONS.has(ext)) return true;
-	if (config.fileTypes.includes("images") && IMAGE_EXTENSIONS.has(ext)) return true;
-	for (const custom of config.customExtensions) {
-		if (ext === custom) return true;
-		// Support multi-part custom extensions like `.tar.gz`.
-		if (custom.indexOf(".", 1) !== -1 && lower.endsWith(custom) && lower.length > custom.length) {
-			return true;
-		}
-	}
-	return false;
 }
 
 /** Checks that `candidateRealPath` is strictly contained within `realRoot`. */
@@ -454,6 +288,14 @@ export async function runCleanupPass(
 	return result;
 }
 
+function nonNegInt(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+function nonNegNum(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
 function normalizeLastRun(raw: unknown): CleanupRunSummary | null {
 	if (typeof raw !== "object" || raw === null) return null;
 	const obj = raw as Record<string, unknown>;
@@ -462,20 +304,20 @@ function normalizeLastRun(raw: unknown): CleanupRunSummary | null {
 	return {
 		timestamp: obj.timestamp,
 		trigger,
-		removedCount:
-			typeof obj.removedCount === "number" && Number.isFinite(obj.removedCount)
-				? Math.max(0, Math.round(obj.removedCount))
-				: 0,
-		bytesFreed:
-			typeof obj.bytesFreed === "number" && Number.isFinite(obj.bytesFreed) ? Math.max(0, obj.bytesFreed) : 0,
-		emptyDirsRemoved:
-			typeof obj.emptyDirsRemoved === "number" && Number.isFinite(obj.emptyDirsRemoved)
-				? Math.max(0, Math.round(obj.emptyDirsRemoved))
-				: 0,
-		skippedCount:
-			typeof obj.skippedCount === "number" && Number.isFinite(obj.skippedCount)
-				? Math.max(0, Math.round(obj.skippedCount))
-				: 0,
+		removedCount: nonNegInt(obj.removedCount),
+		bytesFreed: nonNegNum(obj.bytesFreed),
+		emptyDirsRemoved: nonNegInt(obj.emptyDirsRemoved),
+		skippedCount: nonNegInt(obj.skippedCount),
+		...(typeof obj.scratchRemovedCount === "number"
+			? { scratchRemovedCount: nonNegInt(obj.scratchRemovedCount) }
+			: {}),
+		...(typeof obj.scratchBytesFreed === "number" ? { scratchBytesFreed: nonNegNum(obj.scratchBytesFreed) } : {}),
+		...(typeof obj.worktreesRemovedCount === "number"
+			? { worktreesRemovedCount: nonNegInt(obj.worktreesRemovedCount) }
+			: {}),
+		...(typeof obj.worktreesBytesFreed === "number"
+			? { worktreesBytesFreed: nonNegNum(obj.worktreesBytesFreed) }
+			: {}),
 		error: typeof obj.error === "string" ? obj.error : null,
 	};
 }
@@ -642,7 +484,7 @@ export class UploadCleanupScheduler {
 	#scratchOptions(config: CleanupConfig) {
 		return {
 			enabled: config.scratchEnabled === true,
-			maxAgeDays: config.scratchMaxAgeDays ?? 14,
+			maxAgeDays: config.scratchMaxAgeDays ?? DEFAULT_SCRATCH_MAX_AGE_DAYS,
 			emptyOnly: config.scratchEmptyOnly !== false,
 		};
 	}
@@ -650,8 +492,8 @@ export class UploadCleanupScheduler {
 	#worktreeOptions(config: CleanupConfig) {
 		return {
 			enabled: config.worktreesEnabled === true,
-			roots: config.worktreeRoots ?? ["~/worktrees"],
-			maxAgeDays: config.worktreeMaxAgeDays ?? 7,
+			roots: config.worktreeRoots ?? DEFAULT_WORKTREE_ROOTS,
+			maxAgeDays: config.worktreeMaxAgeDays ?? DEFAULT_WORKTREE_MAX_AGE_DAYS,
 			checkGitHubPr: config.worktreeCheckGitHubPr !== false,
 			preRemoveCommand: config.worktreePreRemoveCommand ?? "",
 		};
