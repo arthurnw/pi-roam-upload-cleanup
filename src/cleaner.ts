@@ -33,6 +33,8 @@ const IN_FLIGHT_SUFFIXES = [
 
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
+/** Node.js `setTimeout` clamps delays above 2^31 - 1 ms (~24.85 days) to 1 ms. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const MIN_INTERVAL_HOURS = 1;
 const MAX_INTERVAL_HOURS = 720;
 const MIN_AGE_DAYS = 1;
@@ -218,6 +220,7 @@ export async function scanUploadsStats(uploadsDir: string): Promise<UploadsDiskS
 
 	const realRoot = await resolveExistingRealRoot(uploadsDir);
 	if (!realRoot) return stats;
+	const visitedDirs = new Set<string>([realRoot]);
 
 	async function walk(dir: string): Promise<void> {
 		let entries: Dirent[];
@@ -235,6 +238,8 @@ export async function scanUploadsStats(uploadsDir: string): Promise<UploadsDiskS
 				try {
 					const realSub = await realpath(fullPath);
 					if (!isStrictlyInsideRoot(realRoot as string, realSub)) continue;
+					if (visitedDirs.has(realSub)) continue;
+					visitedDirs.add(realSub);
 					await walk(realSub);
 				} catch (error) {
 					if (isEnoent(error)) continue;
@@ -298,6 +303,7 @@ export async function runCleanupPass(
 
 	const realRoot = await resolveExistingRealRoot(uploadsDir);
 	if (!realRoot) return result;
+	const visitedDirs = new Set<string>([realRoot]);
 
 	async function walk(dir: string, isRoot: boolean): Promise<void> {
 		let entries: Dirent[];
@@ -323,10 +329,11 @@ export async function runCleanupPass(
 					result.skippedCount += 1;
 					continue;
 				}
-				if (!isStrictlyInsideRoot(realRoot as string, realSub)) {
+				if (!isStrictlyInsideRoot(realRoot as string, realSub) || visitedDirs.has(realSub)) {
 					result.skippedCount += 1;
 					continue;
 				}
+				visitedDirs.add(realSub);
 				await walk(realSub, false);
 			} else if (entry.isFile()) {
 				if (isInFlightTempFile(entry.name)) {
@@ -479,6 +486,7 @@ export class UploadCleanupScheduler {
 	readonly #now: () => number;
 
 	#loaded = false;
+	#loadPromise: Promise<void> | null = null;
 	#stopped = false;
 	#config: CleanupConfig = { ...DEFAULT_CONFIG };
 	#lastRun: CleanupRunSummary | null = null;
@@ -507,10 +515,18 @@ export class UploadCleanupScheduler {
 
 	async #ensureLoaded(): Promise<void> {
 		if (this.#loaded) return;
-		const state = await loadPersistedState(this.#configPath);
-		this.#config = state.config;
-		this.#lastRun = state.lastRun;
-		this.#loaded = true;
+		if (!this.#loadPromise) {
+			this.#loadPromise = loadPersistedState(this.#configPath)
+				.then((state) => {
+					this.#config = state.config;
+					this.#lastRun = state.lastRun;
+					this.#loaded = true;
+				})
+				.finally(() => {
+					this.#loadPromise = null;
+				});
+		}
+		await this.#loadPromise;
 	}
 
 	#clearTimer(): void {
@@ -521,25 +537,42 @@ export class UploadCleanupScheduler {
 		this.#nextRunAt = null;
 	}
 
-	#armTimer(): void {
+	#armTimer(targetRunAt?: number): void {
 		this.#clearTimer();
 		if (this.#stopped || !this.#config.enabled) {
 			return;
 		}
 		const intervalMs = this.#config.intervalHours * MS_PER_HOUR;
 		const now = this.#now();
-		let delayMs = intervalMs;
-		if (this.#lastRun !== null) {
-			const dueAt = this.#lastRun.timestamp + intervalMs;
-			// Never run synchronously on boot; give at least a 60s grace window if overdue.
-			delayMs = Math.max(60_000, Math.min(intervalMs, dueAt - now));
+		let delayMs: number;
+		if (targetRunAt !== undefined) {
+			delayMs = Math.max(0, targetRunAt - now);
+		} else {
+			delayMs = intervalMs;
+			if (this.#lastRun !== null) {
+				const dueAt = this.#lastRun.timestamp + intervalMs;
+				// Never run synchronously on boot; give at least a 60s grace window if overdue.
+				delayMs = Math.max(60_000, Math.min(intervalMs, dueAt - now));
+			}
 		}
-		this.#nextRunAt = now + delayMs;
+		const nextRunAt = now + delayMs;
+		this.#nextRunAt = nextRunAt;
+		// Cap each setTimeout hop to Node's 32-bit signed max (~24.85d) so 30-day intervals never overflow to 1ms.
+		const hopMs = Math.min(delayMs, MAX_TIMEOUT_MS);
 		const timer = setTimeout(() => {
 			this.#timer = null;
+			if (this.#stopped || !this.#config.enabled) {
+				this.#nextRunAt = null;
+				return;
+			}
+			const remaining = nextRunAt - this.#now();
+			if (remaining > 1_000) {
+				this.#armTimer(nextRunAt);
+				return;
+			}
 			this.#nextRunAt = null;
 			void this.#runScheduled();
-		}, delayMs);
+		}, hopMs);
 		timer.unref?.();
 		this.#timer = timer;
 	}

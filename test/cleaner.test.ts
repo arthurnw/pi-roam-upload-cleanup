@@ -304,4 +304,65 @@ describe("scheduler & persistence", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it("does not overflow setTimeout into a 1ms loop when intervalHours is 720 (30 days)", async () => {
+		const root = await makeTempDir("anw-uc-overflow-");
+		const now = Date.UTC(2026, 0, 30, 12, 0, 0);
+		const uploadsDir = path.join(root, "uploads");
+		const configPath = path.join(root, "config", "config.json");
+
+		const scheduler = new UploadCleanupScheduler({
+			uploadsDir,
+			configPath,
+			now: () => now,
+		});
+
+		try {
+			const oldVideo = path.join(uploadsDir, "ws-1", "old.mov");
+			await writeAgedFile(oldVideo, "123456", now - 30 * 86_400_000);
+
+			await scheduler.start();
+			const status = await scheduler.updateConfig({
+				enabled: true,
+				intervalHours: 720,
+				maxAgeDays: 14,
+				fileTypes: ["videos"],
+				customExtensions: [],
+			});
+
+			assert.equal(status.nextRunAt, now + 720 * 3_600_000);
+
+			// Wait 50ms: if setTimeout had overflowed to 1ms, the scheduled cleanup would have fired immediately.
+			await new Promise((r) => setTimeout(r, 50));
+			const after = await scheduler.getStatus();
+			assert.equal(after.lastRun, null);
+			assert.equal(await exists(oldVideo), true);
+		} finally {
+			scheduler.stop();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("handles internal symlink cycles safely without infinite recursion", async () => {
+		const root = await makeTempDir("anw-uc-cycle-");
+		const now = Date.UTC(2026, 0, 30, 12, 0, 0);
+		const uploadsDir = path.join(root, "uploads");
+		const subDir = path.join(uploadsDir, "ws-cycle");
+
+		try {
+			await writeAgedFile(path.join(subDir, "old.mp4"), "12345", now - 20 * 86_400_000);
+			await symlink(uploadsDir, path.join(subDir, "loop-to-root"));
+			await symlink(subDir, path.join(subDir, "loop-to-self"));
+
+			const stats = await scanUploadsStats(uploadsDir);
+			assert.equal(stats.totalCount, 1);
+			assert.equal(stats.videos.count, 1);
+
+			const res = await runCleanupPass(uploadsDir, DEFAULT_CONFIG, { dryRun: true, nowMs: now });
+			assert.equal(res.matchCount, 1);
+			assert.equal(res.skippedCount, 2);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });
