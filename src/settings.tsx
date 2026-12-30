@@ -72,10 +72,23 @@ function parseCustomExtensionsText(text: string): string[] {
 	return result;
 }
 
-function clampDays(raw: string, fallback: number): number {
+function clampDays(raw: string, fallback: number, min = 1): number {
 	const parsed = Number.parseInt(raw.trim(), 10);
 	if (!Number.isFinite(parsed)) return fallback;
-	return Math.min(3_650, Math.max(1, parsed));
+	return Math.min(3_650, Math.max(min, parsed));
+}
+
+function parseRootsText(text: string): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const token of text.split(/[\n,]+/)) {
+		const trimmed = token.trim();
+		if (trimmed && !seen.has(trimmed)) {
+			seen.add(trimmed);
+			out.push(trimmed);
+		}
+	}
+	return out;
 }
 
 function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -94,11 +107,19 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 
 	const daysInputId = useId();
 	const customExtInputId = useId();
+	const scratchDaysInputId = useId();
+	const worktreeDaysInputId = useId();
+	const worktreeRootsInputId = useId();
+	const worktreeHookInputId = useId();
 
 	const [status, setStatus] = useState<CleanupStatus | null>(null);
 	const [livePreview, setLivePreview] = useState<CleanupPreview | null>(null);
 	const [daysDraft, setDaysDraft] = useState("14");
 	const [customExtDraft, setCustomExtDraft] = useState("");
+	const [scratchDaysDraft, setScratchDaysDraft] = useState("14");
+	const [worktreeDaysDraft, setWorktreeDaysDraft] = useState("7");
+	const [worktreeRootsDraft, setWorktreeRootsDraft] = useState("~/worktrees");
+	const [worktreeHookDraft, setWorktreeHookDraft] = useState("");
 	const [loading, setLoading] = useState(true);
 	const [refreshing, setRefreshing] = useState(false);
 	const [saving, setSaving] = useState(false);
@@ -120,6 +141,10 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 		setLivePreview(next.preview);
 		setDaysDraft(String(next.config.maxAgeDays));
 		setCustomExtDraft(next.config.customExtensions.join(", "));
+		setScratchDaysDraft(String(next.config.scratchMaxAgeDays ?? 14));
+		setWorktreeDaysDraft(String(next.config.worktreeMaxAgeDays ?? 7));
+		setWorktreeRootsDraft((next.config.worktreeRoots ?? ["~/worktrees"]).join(", "));
+		setWorktreeHookDraft(next.config.worktreePreRemoveCommand ?? "");
 	}, []);
 
 	const fetchStatus = useCallback(
@@ -191,21 +216,38 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 	);
 
 	const parsedCustomDraft = useMemo(() => parseCustomExtensionsText(customExtDraft), [customExtDraft]);
+	const parsedWorktreeRootsDraft = useMemo(() => parseRootsText(worktreeRootsDraft), [worktreeRootsDraft]);
 
 	const draftConfig = useMemo<CleanupConfig | null>(() => {
 		if (!status) return null;
 		return {
 			...status.config,
-			maxAgeDays: clampDays(daysDraft, status.config.maxAgeDays),
+			maxAgeDays: clampDays(daysDraft, status.config.maxAgeDays, 1),
 			customExtensions: parsedCustomDraft,
+			scratchMaxAgeDays: clampDays(scratchDaysDraft, status.config.scratchMaxAgeDays ?? 14, 0),
+			worktreeMaxAgeDays: clampDays(worktreeDaysDraft, status.config.worktreeMaxAgeDays ?? 7, 0),
+			worktreeRoots: parsedWorktreeRootsDraft,
+			worktreePreRemoveCommand: worktreeHookDraft.trim(),
 		};
-	}, [status, daysDraft, parsedCustomDraft]);
+	}, [
+		status,
+		daysDraft,
+		parsedCustomDraft,
+		scratchDaysDraft,
+		worktreeDaysDraft,
+		parsedWorktreeRootsDraft,
+		worktreeHookDraft,
+	]);
 
 	const hasUnsavedTextEdits = useMemo(() => {
 		if (!status || !draftConfig) return false;
 		return (
 			draftConfig.maxAgeDays !== status.config.maxAgeDays ||
-			!arraysEqual(draftConfig.customExtensions, status.config.customExtensions)
+			!arraysEqual(draftConfig.customExtensions, status.config.customExtensions) ||
+			draftConfig.scratchMaxAgeDays !== (status.config.scratchMaxAgeDays ?? 14) ||
+			draftConfig.worktreeMaxAgeDays !== (status.config.worktreeMaxAgeDays ?? 7) ||
+			!arraysEqual(draftConfig.worktreeRoots ?? [], status.config.worktreeRoots ?? []) ||
+			(draftConfig.worktreePreRemoveCommand ?? "") !== (status.config.worktreePreRemoveCommand ?? "")
 		);
 	}, [status, draftConfig]);
 
@@ -575,20 +617,246 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 				</div>
 			</section>
 
+			{/* Scratch folders cleanup */}
+			<section className="anw-uc__card">
+				<div className="anw-uc__card-head">
+					<h3 className="anw-uc__card-title">Scratch folders</h3>
+					{status.scratchStats ? (
+						<span className="anw-uc__hint">
+							{status.scratchStats.totalCount} folders ({formatBytes(status.scratchStats.totalBytes)}) ·{" "}
+							{status.scratchStats.emptyCount} empty
+						</span>
+					) : null}
+				</div>
+
+				<div className="anw-uc__row">
+					<div className="anw-uc__row-text">
+						<span className="anw-uc__label">Clean up old scratch folders</span>
+						<span className="anw-uc__hint">
+							Remove aged session scratch folders under {status.scratchDir ?? "Pi's scratch folder"}.
+						</span>
+					</div>
+					<button
+						aria-checked={config.scratchEnabled === true}
+						aria-label="Clean up old scratch folders"
+						className="anw-uc__switch"
+						data-checked={config.scratchEnabled === true ? "true" : "false"}
+						disabled={saving}
+						onClick={() =>
+							void commitConfig({ ...draftConfig, scratchEnabled: !(config.scratchEnabled === true) })
+						}
+						role="switch"
+						type="button"
+					>
+						<span className="anw-uc__switch-thumb" />
+					</button>
+				</div>
+
+				<div className="anw-uc__row">
+					<div className="anw-uc__row-text">
+						<span className="anw-uc__label">Only remove empty scratch folders</span>
+						<span className="anw-uc__hint">Skip any scratch folder that still contains files.</span>
+					</div>
+					<button
+						aria-checked={config.scratchEmptyOnly !== false}
+						aria-label="Only remove empty scratch folders"
+						className="anw-uc__switch"
+						data-checked={config.scratchEmptyOnly !== false ? "true" : "false"}
+						disabled={saving}
+						onClick={() =>
+							void commitConfig({ ...draftConfig, scratchEmptyOnly: !(config.scratchEmptyOnly !== false) })
+						}
+						role="switch"
+						type="button"
+					>
+						<span className="anw-uc__switch-thumb" />
+					</button>
+				</div>
+
+				<div className="anw-uc__row">
+					<label className="anw-uc__label" htmlFor={scratchDaysInputId}>
+						Remove scratch folders older than
+					</label>
+					<div className="anw-uc__number-wrap">
+						<input
+							className="anw-uc__number-input"
+							id={scratchDaysInputId}
+							max={3650}
+							min={0}
+							onBlur={() => {
+								if (hasUnsavedTextEdits) handleSaveTextEdits();
+							}}
+							onChange={(e) => setScratchDaysDraft(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Enter" && hasUnsavedTextEdits) handleSaveTextEdits();
+							}}
+							type="number"
+							value={scratchDaysDraft}
+						/>
+						<span className="anw-uc__unit">{t("daysUnit")}</span>
+					</div>
+				</div>
+			</section>
+
+			{/* Git worktrees cleanup */}
+			<section className="anw-uc__card">
+				<div className="anw-uc__card-head">
+					<h3 className="anw-uc__card-title">Git worktrees</h3>
+					{status.worktreeStats ? (
+						<span className="anw-uc__hint">
+							{status.worktreeStats.totalCount} total ({formatBytes(status.worktreeStats.totalBytes)}) ·{" "}
+							{status.worktreeStats.matchCount} clean &amp; merged
+						</span>
+					) : null}
+				</div>
+
+				<div className="anw-uc__row">
+					<div className="anw-uc__row-text">
+						<span className="anw-uc__label">Clean up merged git worktrees</span>
+						<span className="anw-uc__hint">
+							Removes clean linked worktrees whose changes are merged or squash-merged into the default branch.
+							Dirty and unmerged worktrees are never removed.
+						</span>
+					</div>
+					<button
+						aria-checked={config.worktreesEnabled === true}
+						aria-label="Clean up merged git worktrees"
+						className="anw-uc__switch"
+						data-checked={config.worktreesEnabled === true ? "true" : "false"}
+						disabled={saving}
+						onClick={() =>
+							void commitConfig({ ...draftConfig, worktreesEnabled: !(config.worktreesEnabled === true) })
+						}
+						role="switch"
+						type="button"
+					>
+						<span className="anw-uc__switch-thumb" />
+					</button>
+				</div>
+
+				<div className="anw-uc__row">
+					<div className="anw-uc__row-text">
+						<span className="anw-uc__label">Check GitHub PRs for squash merges</span>
+						<span className="anw-uc__hint">
+							Uses gh CLI as a fallback when conflict resolutions change the squash patch hash.
+						</span>
+					</div>
+					<button
+						aria-checked={config.worktreeCheckGitHubPr !== false}
+						aria-label="Check GitHub PRs for squash merges"
+						className="anw-uc__switch"
+						data-checked={config.worktreeCheckGitHubPr !== false ? "true" : "false"}
+						disabled={saving}
+						onClick={() =>
+							void commitConfig({
+								...draftConfig,
+								worktreeCheckGitHubPr: !(config.worktreeCheckGitHubPr !== false),
+							})
+						}
+						role="switch"
+						type="button"
+					>
+						<span className="anw-uc__switch-thumb" />
+					</button>
+				</div>
+
+				<div className="anw-uc__row">
+					<label className="anw-uc__label" htmlFor={worktreeDaysInputId}>
+						Remove merged worktrees older than
+					</label>
+					<div className="anw-uc__number-wrap">
+						<input
+							className="anw-uc__number-input"
+							id={worktreeDaysInputId}
+							max={3650}
+							min={0}
+							onBlur={() => {
+								if (hasUnsavedTextEdits) handleSaveTextEdits();
+							}}
+							onChange={(e) => setWorktreeDaysDraft(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Enter" && hasUnsavedTextEdits) handleSaveTextEdits();
+							}}
+							type="number"
+							value={worktreeDaysDraft}
+						/>
+						<span className="anw-uc__unit">{t("daysUnit")}</span>
+					</div>
+				</div>
+
+				<div className="anw-uc__field">
+					<label className="anw-uc__label" htmlFor={worktreeRootsInputId}>
+						Worktree directories to scan
+					</label>
+					<input
+						className="anw-uc__text-input"
+						id={worktreeRootsInputId}
+						onBlur={() => {
+							if (hasUnsavedTextEdits) handleSaveTextEdits();
+						}}
+						onChange={(e) => setWorktreeRootsDraft(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" && hasUnsavedTextEdits) handleSaveTextEdits();
+						}}
+						placeholder="~/worktrees"
+						type="text"
+						value={worktreeRootsDraft}
+					/>
+					<span className="anw-uc__hint">Comma-separated directories containing linked git worktrees.</span>
+				</div>
+
+				<div className="anw-uc__field">
+					<label className="anw-uc__label" htmlFor={worktreeHookInputId}>
+						Pre-remove hook command (optional)
+					</label>
+					<input
+						className="anw-uc__text-input"
+						id={worktreeHookInputId}
+						onBlur={() => {
+							if (hasUnsavedTextEdits) handleSaveTextEdits();
+						}}
+						onChange={(e) => setWorktreeHookDraft(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter" && hasUnsavedTextEdits) handleSaveTextEdits();
+						}}
+						placeholder='e.g. wt rm "$WORKTREE_PATH"'
+						type="text"
+						value={worktreeHookDraft}
+					/>
+					<span className="anw-uc__hint">
+						Optional shell command run before git worktree remove. Env vars: WORKTREE_PATH, REPO_ROOT, BRANCH,
+						REASON.
+					</span>
+				</div>
+			</section>
+
 			{/* Preview & Manual Run */}
 			<section className="anw-uc__card">
 				<h3 className="anw-uc__card-title">{t("previewHeading")}</h3>
 
 				<div className="anw-uc__preview-box">
 					<div className="anw-uc__preview-copy">
-						{preview.matchCount > 0 ? (
+						{preview.matchCount > 0 ||
+						(preview.scratchMatchCount ?? 0) > 0 ||
+						(preview.worktreeMatchCount ?? 0) > 0 ? (
 							<>
 								<span className="anw-uc__preview-strong">
-									{formatFileCount(preview.matchCount)} ({formatBytes(preview.matchBytes)})
+									{[
+										preview.matchCount > 0
+											? `${formatFileCount(preview.matchCount)} (${formatBytes(preview.matchBytes)})`
+											: null,
+										(preview.scratchMatchCount ?? 0) > 0
+											? `${preview.scratchMatchCount} scratch (${formatBytes(preview.scratchMatchBytes ?? 0)})`
+											: null,
+										(preview.worktreeMatchCount ?? 0) > 0
+											? `${preview.worktreeMatchCount} worktrees (${formatBytes(preview.worktreeMatchBytes ?? 0)})`
+											: null,
+									]
+										.filter(Boolean)
+										.join(" · ")}
 								</span>
 								<span className="anw-uc__hint">
-									match your current rules (older than {draftConfig.maxAgeDays}{" "}
-									{draftConfig.maxAgeDays === 1 ? "day" : "days"}) and will be removed on the next cleanup.
+									match your current rules and will be removed on the next cleanup.
 								</span>
 							</>
 						) : stats.totalCount > 0 ? (
@@ -655,9 +923,23 @@ export function UploadCleanupSettings(_props: PreferenceSectionProps) {
 					<output className="anw-uc__banner anw-uc__banner--ok">
 						{recentRun.error
 							? recentRun.error
-							: recentRun.removedCount > 0
-								? `Removed ${formatFileCount(recentRun.removedCount)} and freed ${formatBytes(recentRun.bytesFreed)}.`
-								: "Cleanup completed. No files matched."}
+							: recentRun.removedCount > 0 ||
+									(recentRun.scratchRemovedCount ?? 0) > 0 ||
+									(recentRun.worktreesRemovedCount ?? 0) > 0
+								? `Removed ${[
+										recentRun.removedCount > 0
+											? `${formatFileCount(recentRun.removedCount)} (${formatBytes(recentRun.bytesFreed)})`
+											: null,
+										(recentRun.scratchRemovedCount ?? 0) > 0
+											? `${recentRun.scratchRemovedCount} scratch (${formatBytes(recentRun.scratchBytesFreed ?? 0)})`
+											: null,
+										(recentRun.worktreesRemovedCount ?? 0) > 0
+											? `${recentRun.worktreesRemovedCount} worktrees (${formatBytes(recentRun.worktreesBytesFreed ?? 0)})`
+											: null,
+									]
+										.filter(Boolean)
+										.join(", ")}.`
+								: "Cleanup completed. Nothing matched."}
 					</output>
 				)}
 

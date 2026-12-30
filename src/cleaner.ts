@@ -13,6 +13,12 @@ import type {
 	FileTypePreset,
 	UploadsDiskStats,
 } from "../contract.ts";
+import {
+	normalizeWorktreeRoots,
+	resolveScratchDir,
+	runScratchCleanupPass,
+	runWorktreeCleanupPass,
+} from "./workspace-cleaner.ts";
 
 export const VIDEO_EXTENSIONS: ReadonlySet<string> = new Set([".mov", ".mp4", ".webm", ".m4v"]);
 export const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic"]);
@@ -46,6 +52,14 @@ export const DEFAULT_CONFIG: CleanupConfig = {
 	maxAgeDays: 14,
 	fileTypes: ["videos", "images"],
 	customExtensions: [],
+	scratchEnabled: false,
+	scratchMaxAgeDays: 14,
+	scratchEmptyOnly: true,
+	worktreesEnabled: false,
+	worktreeRoots: ["~/worktrees"],
+	worktreeMaxAgeDays: 7,
+	worktreeCheckGitHubPr: true,
+	worktreePreRemoveCommand: "",
 };
 
 type PersistedState = {
@@ -141,12 +155,41 @@ export function normalizeConfig(input: Partial<CleanupConfig> | null | undefined
 		? normalizeExtensionList(raw.customExtensions.filter((v): v is string => typeof v === "string"))
 		: [...DEFAULT_CONFIG.customExtensions];
 
+	const scratchEnabled = typeof raw.scratchEnabled === "boolean" ? raw.scratchEnabled : false;
+	const rawScratchAge =
+		typeof raw.scratchMaxAgeDays === "number" && Number.isFinite(raw.scratchMaxAgeDays)
+			? Math.round(raw.scratchMaxAgeDays)
+			: 14;
+	const scratchMaxAgeDays = Math.min(MAX_AGE_DAYS, Math.max(0, rawScratchAge));
+	const scratchEmptyOnly = typeof raw.scratchEmptyOnly === "boolean" ? raw.scratchEmptyOnly : true;
+
+	const worktreesEnabled = typeof raw.worktreesEnabled === "boolean" ? raw.worktreesEnabled : false;
+	const worktreeRoots = Array.isArray(raw.worktreeRoots)
+		? normalizeWorktreeRoots(raw.worktreeRoots.filter((v): v is string => typeof v === "string"))
+		: ["~/worktrees"];
+	const rawWorktreeAge =
+		typeof raw.worktreeMaxAgeDays === "number" && Number.isFinite(raw.worktreeMaxAgeDays)
+			? Math.round(raw.worktreeMaxAgeDays)
+			: 7;
+	const worktreeMaxAgeDays = Math.min(MAX_AGE_DAYS, Math.max(0, rawWorktreeAge));
+	const worktreeCheckGitHubPr = typeof raw.worktreeCheckGitHubPr === "boolean" ? raw.worktreeCheckGitHubPr : true;
+	const worktreePreRemoveCommand =
+		typeof raw.worktreePreRemoveCommand === "string" ? raw.worktreePreRemoveCommand.trim() : "";
+
 	return {
 		enabled,
 		intervalHours,
 		maxAgeDays,
 		fileTypes,
 		customExtensions,
+		scratchEnabled,
+		scratchMaxAgeDays,
+		scratchEmptyOnly,
+		worktreesEnabled,
+		worktreeRoots,
+		worktreeMaxAgeDays,
+		worktreeCheckGitHubPr,
+		worktreePreRemoveCommand,
 	};
 }
 
@@ -596,20 +639,64 @@ export class UploadCleanupScheduler {
 		});
 	}
 
+	#scratchOptions(config: CleanupConfig) {
+		return {
+			enabled: config.scratchEnabled === true,
+			maxAgeDays: config.scratchMaxAgeDays ?? 14,
+			emptyOnly: config.scratchEmptyOnly !== false,
+		};
+	}
+
+	#worktreeOptions(config: CleanupConfig) {
+		return {
+			enabled: config.worktreesEnabled === true,
+			roots: config.worktreeRoots ?? ["~/worktrees"],
+			maxAgeDays: config.worktreeMaxAgeDays ?? 7,
+			checkGitHubPr: config.worktreeCheckGitHubPr !== false,
+			preRemoveCommand: config.worktreePreRemoveCommand ?? "",
+		};
+	}
+
 	async getStatus(): Promise<CleanupStatus> {
 		await this.#ensureLoaded();
-		const [stats, previewResult] = await Promise.all([
+		const nowMs = this.#now();
+		const scratchDir = resolveScratchDir(this.#uploadsDir);
+		const [stats, previewResult, scratchRes, worktreeRes] = await Promise.all([
 			scanUploadsStats(this.#uploadsDir),
-			runCleanupPass(this.#uploadsDir, this.#config, { dryRun: true, nowMs: this.#now() }),
+			runCleanupPass(this.#uploadsDir, this.#config, { dryRun: true, nowMs }),
+			runScratchCleanupPass(scratchDir, this.#scratchOptions(this.#config), { dryRun: true, nowMs }),
+			runWorktreeCleanupPass(this.#worktreeOptions(this.#config), { dryRun: true, nowMs }),
 		]);
 		return {
 			uploadsDir: this.#uploadsDir,
+			scratchDir,
 			stats,
+			scratchStats: {
+				totalCount: scratchRes.stats.totalCount,
+				totalBytes: scratchRes.stats.totalBytes,
+				emptyCount: scratchRes.stats.emptyCount,
+				matchCount: scratchRes.matchCount,
+				matchBytes: scratchRes.matchBytes,
+				skippedCount: scratchRes.skippedCount,
+			},
+			worktreeStats: {
+				totalCount: worktreeRes.totalCount,
+				totalBytes: worktreeRes.totalBytes,
+				matchCount: worktreeRes.matchCount,
+				matchBytes: worktreeRes.matchBytes,
+				skippedDirty: worktreeRes.skippedDirty,
+				skippedUnmerged: worktreeRes.skippedUnmerged,
+				skippedRecent: worktreeRes.skippedRecent,
+			},
 			config: this.#config,
 			preview: {
 				matchCount: previewResult.matchCount,
 				matchBytes: previewResult.matchBytes,
 				skippedCount: previewResult.skippedCount,
+				scratchMatchCount: scratchRes.matchCount,
+				scratchMatchBytes: scratchRes.matchBytes,
+				worktreeMatchCount: worktreeRes.matchCount,
+				worktreeMatchBytes: worktreeRes.matchBytes,
 			},
 			lastRun: this.#lastRun,
 			nextRunAt: this.#nextRunAt,
@@ -618,12 +705,22 @@ export class UploadCleanupScheduler {
 
 	async preview(candidateConfig: CleanupConfig): Promise<CleanupPreview> {
 		await this.#ensureLoaded();
+		const nowMs = this.#now();
 		const normalized = normalizeConfig(candidateConfig);
-		const pass = await runCleanupPass(this.#uploadsDir, normalized, { dryRun: true, nowMs: this.#now() });
+		const scratchDir = resolveScratchDir(this.#uploadsDir);
+		const [pass, scratchRes, worktreeRes] = await Promise.all([
+			runCleanupPass(this.#uploadsDir, normalized, { dryRun: true, nowMs }),
+			runScratchCleanupPass(scratchDir, this.#scratchOptions(normalized), { dryRun: true, nowMs }),
+			runWorktreeCleanupPass(this.#worktreeOptions(normalized), { dryRun: true, nowMs }),
+		]);
 		return {
 			matchCount: pass.matchCount,
 			matchBytes: pass.matchBytes,
 			skippedCount: pass.skippedCount,
+			scratchMatchCount: scratchRes.matchCount,
+			scratchMatchBytes: scratchRes.matchBytes,
+			worktreeMatchCount: worktreeRes.matchCount,
+			worktreeMatchBytes: worktreeRes.matchBytes,
 		};
 	}
 
@@ -643,11 +740,22 @@ export class UploadCleanupScheduler {
 		const task = (async (): Promise<CleanupRunSummary> => {
 			const timestamp = this.#now();
 			try {
-				const pass = await runCleanupPass(this.#uploadsDir, this.#config, {
-					dryRun: false,
-					nowMs: timestamp,
-					all: options?.all === true,
-				});
+				const scratchDir = resolveScratchDir(this.#uploadsDir);
+				const [pass, scratchRes, worktreeRes] = await Promise.all([
+					runCleanupPass(this.#uploadsDir, this.#config, {
+						dryRun: false,
+						nowMs: timestamp,
+						all: options?.all === true,
+					}),
+					runScratchCleanupPass(scratchDir, this.#scratchOptions(this.#config), {
+						dryRun: false,
+						nowMs: timestamp,
+					}),
+					runWorktreeCleanupPass(this.#worktreeOptions(this.#config), {
+						dryRun: false,
+						nowMs: timestamp,
+					}),
+				]);
 				const summary: CleanupRunSummary = {
 					timestamp,
 					trigger,
@@ -655,6 +763,10 @@ export class UploadCleanupScheduler {
 					bytesFreed: pass.bytesFreed,
 					emptyDirsRemoved: pass.emptyDirsRemoved,
 					skippedCount: pass.skippedCount,
+					scratchRemovedCount: scratchRes.removedCount,
+					scratchBytesFreed: scratchRes.bytesFreed,
+					worktreesRemovedCount: worktreeRes.removedCount,
+					worktreesBytesFreed: worktreeRes.bytesFreed,
 					error: null,
 				};
 				this.#lastRun = summary;
@@ -668,6 +780,10 @@ export class UploadCleanupScheduler {
 					bytesFreed: 0,
 					emptyDirsRemoved: 0,
 					skippedCount: 0,
+					scratchRemovedCount: 0,
+					scratchBytesFreed: 0,
+					worktreesRemovedCount: 0,
+					worktreesBytesFreed: 0,
 					error: error instanceof Error ? error.message : String(error),
 				};
 				this.#lastRun = summary;

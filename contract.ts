@@ -28,8 +28,37 @@ export const CleanupConfigSchema = obj({
 	maxAgeDays: int(),
 	fileTypes: arr(FileTypePresetSchema),
 	customExtensions: arr(str()),
+	scratchEnabled: opt(bool()),
+	scratchMaxAgeDays: opt(int()),
+	scratchEmptyOnly: opt(bool()),
+	worktreesEnabled: opt(bool()),
+	worktreeRoots: opt(arr(str())),
+	worktreeMaxAgeDays: opt(int()),
+	worktreeCheckGitHubPr: opt(bool()),
+	worktreePreRemoveCommand: opt(str()),
 });
 export type CleanupConfig = Static<typeof CleanupConfigSchema>;
+
+export const ScratchStatsSchema = obj({
+	totalCount: int(),
+	totalBytes: num(),
+	emptyCount: int(),
+	matchCount: int(),
+	matchBytes: num(),
+	skippedCount: int(),
+});
+export type ScratchStats = Static<typeof ScratchStatsSchema>;
+
+export const WorktreeStatsSchema = obj({
+	totalCount: int(),
+	totalBytes: num(),
+	matchCount: int(),
+	matchBytes: num(),
+	skippedDirty: int(),
+	skippedUnmerged: int(),
+	skippedRecent: int(),
+});
+export type WorktreeStats = Static<typeof WorktreeStatsSchema>;
 
 export const CategoryStatsSchema = obj({
 	count: int(),
@@ -50,6 +79,10 @@ export const CleanupPreviewSchema = obj({
 	matchCount: int(),
 	matchBytes: num(),
 	skippedCount: int(),
+	scratchMatchCount: opt(int()),
+	scratchMatchBytes: opt(num()),
+	worktreeMatchCount: opt(int()),
+	worktreeMatchBytes: opt(num()),
 });
 export type CleanupPreview = Static<typeof CleanupPreviewSchema>;
 
@@ -60,13 +93,20 @@ export const CleanupRunSummarySchema = obj({
 	bytesFreed: num(),
 	emptyDirsRemoved: int(),
 	skippedCount: int(),
+	scratchRemovedCount: opt(int()),
+	scratchBytesFreed: opt(num()),
+	worktreesRemovedCount: opt(int()),
+	worktreesBytesFreed: opt(num()),
 	error: nullable(str()),
 });
 export type CleanupRunSummary = Static<typeof CleanupRunSummarySchema>;
 
 export const CleanupStatusSchema = obj({
 	uploadsDir: str(),
+	scratchDir: opt(str()),
 	stats: UploadsDiskStatsSchema,
+	scratchStats: opt(ScratchStatsSchema),
+	worktreeStats: opt(WorktreeStatsSchema),
 	config: CleanupConfigSchema,
 	preview: CleanupPreviewSchema,
 	lastRun: nullable(CleanupRunSummarySchema),
