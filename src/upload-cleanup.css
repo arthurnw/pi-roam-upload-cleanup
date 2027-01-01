@@ -625,7 +625,43 @@
 	color: var(--uc-muted);
 }
 
+@media (max-width: 560px), (pointer: coarse) {
+	.anw-uc__icon-btn {
+		width: 36px;
+		height: 36px;
+	}
+
+	.anw-uc__segmented {
+		max-width: 100%;
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
+
+	.anw-uc__segmented::-webkit-scrollbar {
+		display: none;
+	}
+
+	.anw-uc__seg-btn,
+	.anw-uc__btn {
+		min-height: 36px;
+	}
+
+	.anw-uc__number-input,
+	.anw-uc__text-input {
+		min-height: 40px;
+		font-size: 16px;
+	}
+}
+
 @media (max-width: 560px) {
+	.anw-uc__card {
+		padding: 14px;
+	}
+
+	.anw-uc__custom-row {
+		flex-wrap: wrap;
+	}
+
 	.anw-uc__breakdown,
 	.anw-uc__preset-grid,
 	.anw-uc__meta-grid {
